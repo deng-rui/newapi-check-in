@@ -48,9 +48,10 @@ from utils.browser import (
 	verify_browser_login,
 	wait_for_waf_ready,
 )
-from utils.config import AccountConfig, AppConfig, ProviderConfig, load_accounts_config
+from utils.config import NEW_API_CHECKIN_PATH, AccountConfig, AppConfig, ProviderConfig, load_accounts_config
 from utils.debug import debug_print, is_debug_enabled
 from utils.headers import get_browser_headers
+from utils.newapi import CheckinResult, execute_new_api_checkin
 from utils.notify import notify
 from utils.oauth_agentrouter import AgentRouterOAuthClient
 from utils.proxy import get_playwright_proxy, get_proxy_server
@@ -111,6 +112,14 @@ def get_site_cookies(cookies_data) -> dict:
 		for name, value in parse_cookies(cookies_data).items()
 		if name not in {'user_session', '__Host-user_session_same_site', 'logged_in', '_forum_session', 'github_session', 'linuxdo_session'}
 	}
+
+
+def get_bearer_cookie(cookies_data) -> object:
+	"""兼容浏览器复制的 authorization、Bearer 两种 Cookie 键名。"""
+	for name, value in parse_cookies(cookies_data).items():
+		if str(name).casefold() in {'authorization', 'bearer'}:
+			return value
+	return None
 
 
 def set_site_cookies(client: httpx.Client, cookies: dict, domain: str) -> None:
@@ -472,16 +481,16 @@ async def check_in_anyrouter_profile(
 				if refresh_cookie:
 					print(f'[AUTH] {account_name}: Using auth method -> new_api_refresh')
 				else:
-					credentials = bearer_authorization(parse_cookies(account.cookies).get('authorization'))
+					credentials = bearer_authorization(get_bearer_cookie(account.cookies))
 					print(f'[AUTH] {account_name}: Using auth method -> Bearer token')
-				if not api_user:
-					raise RuntimeError('令牌认证需要配置 api_user')
 				stage = '创建令牌请求会话'
 				request = await resources.enter_async_context(profile_request_session(provider, refresh_cookie))
 				if refresh_cookie:
 					stage = '刷新访问令牌'
 					credentials = await refresh_profile_token(request, provider)
-				headers = {'Authorization': credentials, provider.api_user_key: api_user}
+				headers = {'Authorization': credentials} if credentials else {}
+				if api_user:
+					headers[provider.api_user_key] = api_user
 				stage = '使用配置的令牌核验账号、余额及今日签到状态'
 				user, checked = await request_profile(request, provider, headers, api_user)
 			before = user_info_from_profile(user)
@@ -526,15 +535,30 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		return False, None, None
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
-	if provider_config.uses_anyrouter_profile():
+	if provider_config.uses_anyrouter_profile() and not account.token:
 		return await check_in_anyrouter_profile(account, provider_config, account_name)
+
+	if (
+		provider_config.name == 'agentrouter'
+		and not account.has_access_token()
+		and not account.has_login_credentials()
+		and not account.has_oauth_session()
+	):
+		message = 'AgentRouter 需要 email+password 或 OAuth 会话重新登录，静态 Cookie 不能确认签到'
+		print(f'[FAILED] {account_name}: {message}')
+		return False, None, {'success': False, 'error': message}
 
 	# 用户名或邮箱密码优先；登录失败不能回退到旧会话制造签到成功。
 	all_cookies = None
 	resolved_api_user: str | None = None
 	auth_method = None
 	login_result = None
-	if account.has_login_credentials():
+	if account.token:
+		auth_method = 'access token'
+		all_cookies = await prepare_cookies(account_name, provider_config, {})
+		if all_cookies is None:
+			return False, None, None
+	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting username/email and password login (priority)...')
 		assert account.email is not None and account.password is not None
 		login_result = await login_with_credentials(
@@ -566,7 +590,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
-	if not all_cookies:
+	if all_cookies is None or (not all_cookies and not account.token):
 		return False, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
@@ -580,6 +604,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		api_user_override=resolved_api_user,
 		use_proxy=provider_config.use_proxy,
 		login_result=login_result,
+		token=account.token,
 	)
 
 
@@ -636,6 +661,7 @@ def run_check_in_requests(
 	api_user_override: str | None = None,
 	use_proxy: bool = False,
 	login_result: BrowserLoginResult | None = None,
+	token: str | None = None,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
 	user_info_before = login_result.user_info_before if login_result else None
@@ -644,48 +670,61 @@ def run_check_in_requests(
 		proxy_url = get_proxy_server(use_proxy=use_proxy)
 		if proxy_url:
 			client_kwargs['proxy'] = proxy_url
-			if is_debug_enabled():
-				print(f'[INFO] {account_name}: HTTP client proxy enabled: {proxy_url}')
-			else:
-				print(f'[INFO] {account_name}: HTTP client proxy enabled')
+			print(f'[INFO] {account_name}: HTTP client proxy enabled' if not is_debug_enabled() else f'[INFO] {account_name}: HTTP client proxy enabled: {proxy_url}')
 		elif use_proxy:
 			print(f'[WARN] {account_name}: Provider requires proxy but CHECKIN_PROXY_URL is not set')
 
 		with httpx.Client(**client_kwargs) as client:
 			set_site_cookies(client, all_cookies, provider_config.domain)
-
 			headers = get_browser_headers(provider_config.domain)
-
 			api_user = api_user_override or account.api_user
-			if api_user:
+			if token:
+				headers['Authorization'] = bearer_authorization(token)
+			else:
+				bearer_cookie = get_bearer_cookie(account.cookies)
+				if bearer_cookie:
+					headers['Authorization'] = bearer_authorization(bearer_cookie)
+			if api_user and not headers.get('Authorization'):
 				headers[provider_config.api_user_key] = str(api_user)
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
-			if provider_config.name == 'agentrouter' and not provider_config.needs_manual_check_in():
-				user_info_after = get_user_info(client, headers, user_info_url)
-				if login_result:
-					return build_login_check_in_result(login_result.checked_in, user_info_before, user_info_after)
-				user_info_after.setdefault('error', 'AgentRouter 需要配置 email+password 或 OAuth 会话重新登录')
-				return False, user_info_after.copy(), user_info_after
+			if provider_config.sign_in_path == NEW_API_CHECKIN_PATH:
+				if not headers.get('Authorization') and not (all_cookies and api_user):
+					return False, None, {'success': False, 'error': '缺少访问令牌或可用 Cookie 会话'}
+				user_info_before = get_user_info(client, headers, user_info_url)
+				if not user_info_before.get('success'):
+					return False, user_info_before, {**user_info_before, 'new_api_checkin': CheckinResult('failed', f'账户资料验证失败，未发送签到请求。{user_info_before.get("error", "未知错误")}')}
+				result = execute_new_api_checkin(client, provider_config.domain.rstrip('/') + NEW_API_CHECKIN_PATH, headers)
+				print(f"[{'SUCCESS' if result.success else 'FAILED'}] {account_name}: {result.message}")
+				user_info_after = user_info_before
+				if result.state in ('awarded', 'confirmed'):
+					user_info_after = get_user_info(client, headers, user_info_url)
+				status = {
+					'already_checked': '今日已签到',
+					'awarded': '签到成功',
+					'confirmed': '已确认签到但奖励未知',
+				}.get(result.state)
+				if status:
+					user_info_after = {**user_info_after, 'check_in_status': status}
+				return result.success, user_info_before, {**user_info_after, 'new_api_checkin': result}
 
 			user_info_before = get_user_info(client, headers, user_info_url)
-			if not user_info_before.get('success'):
-				print(user_info_before.get('error', 'Unknown error'))
-
+			if provider_config.name == 'agentrouter' and not provider_config.needs_manual_check_in():
+				if login_result:
+					return build_login_check_in_result(login_result.checked_in, user_info_before, user_info_before.copy())
+				return False, user_info_before, {
+					'success': False,
+					'error': 'AgentRouter 需要配置 email+password 或 OAuth 会话重新登录',
+				}
 			if provider_config.needs_manual_check_in():
 				status = execute_check_in(client, account_name, provider_config, headers)
 				user_info_after = get_user_info(client, headers, user_info_url)
 				user_info_after['check_in_status'] = status or '签到失败'
 				return bool(status) and bool(user_info_after.get('success')), user_info_before, user_info_after
-
 			user_info_after = get_user_info(client, headers, user_info_url)
 			if user_info_after and user_info_after.get('success'):
-				print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
 				return True, user_info_before, user_info_after
-			error = user_info_after.get('error', 'Unknown error') if user_info_after else 'Unknown error'
-			print(f'[FAILED] {account_name}: Auto check-in failed - {error}')
 			return False, user_info_before, user_info_after
-
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error occurred during check-in process - {str(e)[:50]}...')
 		return False, user_info_before, {'success': False, 'error': f'签到请求失败：{str(e)[:50]}'}

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Literal
 
 ANYROUTER_ORIGIN = 'https://anyrouter.top'
+NEW_API_CHECKIN_PATH = '/api/user/checkin'
 
 
 @dataclass
@@ -99,7 +100,7 @@ class AppConfig:
 				name='anyrouter',
 				domain=ANYROUTER_ORIGIN,
 				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				sign_in_path=NEW_API_CHECKIN_PATH,
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',
@@ -164,6 +165,7 @@ class AccountConfig:
 
 	cookies: dict | str | None
 	api_user: str | None = None
+	token: str | None = None
 	provider: str = 'anyrouter'
 	name: str | None = None
 	email: str | None = None
@@ -179,11 +181,19 @@ class AccountConfig:
 		name = data.get('name', f'Account {index + 1}')
 		cookies = data.get('cookies')
 		oauth_cookies = cookies if isinstance(cookies, dict) else {}
+		if isinstance(cookies, str):
+			oauth_cookies = {
+				key.strip(): value.strip()
+				for item in cookies.split(';')
+				if '=' in item
+				for key, value in [item.strip().split('=', 1)]
+			}
 
 		return cls(
 			cookies=cookies,
 			new_api_refresh=data.get('new_api_refresh') or oauth_cookies.get('new_api_refresh'),
 			api_user=data.get('api_user'),
+			token=data.get('token'),
 			provider=provider,
 			name=name if name else None,
 			email=data.get('email'),
@@ -191,6 +201,10 @@ class AccountConfig:
 			github_session=data.get('github_session') or oauth_cookies.get('user_session'),
 			linuxdo_session=data.get('linuxdo_session') or oauth_cookies.get('_forum_session'),
 		)
+
+	def has_access_token(self) -> bool:
+		"""判断是否配置了长期访问令牌。"""
+		return isinstance(self.token, str) and bool(self.token.strip())
 
 	def has_login_credentials(self) -> bool:
 		"""email 保存登录名，可填写用户名或邮箱。"""
@@ -202,7 +216,7 @@ class AccountConfig:
 
 	def has_refresh_token(self) -> bool:
 		"""判断是否配置了 AnyRouter 的会话刷新 Cookie。"""
-		return bool(self.new_api_refresh and self.new_api_refresh.strip())
+		return isinstance(self.new_api_refresh, str) and bool(self.new_api_refresh.strip())
 
 	def get_display_name(self, index: int) -> str:
 		"""获取显示名称"""
@@ -237,12 +251,10 @@ def load_accounts_config() -> list[AccountConfig] | None:
 			account = AccountConfig.from_dict(account_dict, i)
 			has_login = account.has_login_credentials()
 			has_oauth = account.has_oauth_session()
-			if not account.api_user and not has_login and not has_oauth:
-				print(f'ERROR: Account {i + 1} missing api_user - only password or OAuth login can omit it')
-				return None
-
-			if not account.cookies and not has_login and not has_oauth and not account.has_refresh_token():
-				print(f'ERROR: Account {i + 1} must have cookies, email+password, or an OAuth session')
+			has_token = account.has_access_token()
+			has_refresh = account.has_refresh_token()
+			if not account.cookies and not has_login and not has_oauth and not has_token and not has_refresh:
+				print(f'ERROR: Account {i + 1} must have cookies, email+password, OAuth, or token')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:
