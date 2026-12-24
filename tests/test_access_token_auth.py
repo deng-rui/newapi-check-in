@@ -122,3 +122,8 @@ def test_agentrouter_static_cookie_cannot_claim_success(monkeypatch):
 
 	assert not success
 	assert '静态 Cookie' in after['error']
+
+
+def test_bearer_cookie_alias_is_not_supported():
+	assert checkin.get_bearer_cookie({'Bearer': 'legacy-token'}) is None
+	assert checkin.get_bearer_cookie({'authorization': 'token'}) == 'token'

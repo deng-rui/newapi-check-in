@@ -10,7 +10,7 @@ AnyRouter 推荐使用长期访问令牌 `token`。`api_user` 对 `token` 和密
 | --- | --- | --- |
 | `token` | 面板「访问令牌」生成的令牌，发送为 `Authorization: Bearer` | 否 |
 | `cookies.new_api_refresh` | NewAPI 刷新 Cookie，先换取短期 Bearer 再签到 | 否 |
-| `cookies.Bearer` 或 `cookies.authorization` | 已有的 Bearer 令牌，支持裸令牌或带 `Bearer ` 前缀 | 否，可用于额外账号核验 |
+| `cookies.authorization` | 已有的 Bearer 令牌，支持裸令牌或带 `Bearer ` 前缀 | 否，可用于额外账号核验 |
 | `email` + `password` | 在浏览器中登录并完成官网签到 | 否 |
 | 普通 `cookies` | 兼容旧版或自定义 Provider | 通常是 |
 
@@ -58,7 +58,7 @@ AnyRouter 推荐使用长期访问令牌 `token`。`api_user` 对 `token` 和密
 - `token`：长期访问令牌。脚本仍会先获取 AnyRouter 的 WAF Cookie，再访问签到接口。
 - `cookies`：Cookie 对象或 `name=value; name2=value2` 字符串。
 - `cookies.new_api_refresh`：刷新会话 Cookie。它只发送到 `/api/user/auth/refresh`，可省略 `api_user`。
-- `cookies.Bearer` / `cookies.authorization`：Bearer 令牌。
+- `cookies.authorization`：Bearer 令牌，支持裸令牌或带 `Bearer ` 前缀。
 - `api_user`：旧版 Cookie 或刷新令牌的账号 ID。访问令牌登录可省略。
 - `email`、`password`：官网密码登录。密码登录失败时不会回退到旧 Cookie。
 - `github_session`、`linuxdo_session`：AgentRouter 的 OAuth 会话。

@@ -115,9 +115,9 @@ def get_site_cookies(cookies_data) -> dict:
 
 
 def get_bearer_cookie(cookies_data) -> object:
-	"""兼容浏览器复制的 authorization、Bearer 两种 Cookie 键名。"""
+	"""读取 AnyRouter 的 authorization Cookie。"""
 	for name, value in parse_cookies(cookies_data).items():
-		if str(name).casefold() in {'authorization', 'bearer'}:
+		if str(name).casefold() == 'authorization':
 			return value
 	return None
 
